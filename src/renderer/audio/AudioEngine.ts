@@ -11,9 +11,14 @@ function makeImpulse(ctx: AudioContext, seconds: number, decay: number): AudioBu
   const impulse = ctx.createBuffer(2, length, rate);
   for (let ch = 0; ch < 2; ch++) {
     const data = impulse.getChannelData(ch);
+    // Smooth the white noise with a one-pole lowpass: real rooms lose their
+    // high frequencies faster, so the tail sounds like a space instead of hiss.
+    let smooth = 0;
     for (let i = 0; i < length; i++) {
       const t = i / length;
-      data[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, decay);
+      const white = Math.random() * 2 - 1;
+      smooth += 0.42 * (white - smooth);
+      data[i] = smooth * Math.pow(1 - t, decay);
     }
   }
   return impulse;
@@ -179,7 +184,7 @@ export class AudioEngine {
     this.high.frequency.value = 4200;
 
     this.convolver = ctx.createConvolver();
-    this.convolver.buffer = makeImpulse(ctx, 1.1, 3.2);
+    this.convolver.buffer = makeImpulse(ctx, 2.6, 1.8);
     this.dryReverb = ctx.createGain();
     this.wetReverb = ctx.createGain();
     this.wetReverb.gain.value = 0;
@@ -545,9 +550,11 @@ export class AudioEngine {
 
   setReverb(amount: number) {
     this.buildGraph();
-    const wet = clamp(amount, 0, 1) * 0.45;
+    // Give the wet tail real presence: raise its ceiling and duck the dry path
+    // enough that the space is audible without sounding like two songs layered.
+    const wet = clamp(amount, 0, 1) * 0.7;
     this.wetReverb.gain.setTargetAtTime(wet, this.ctx.currentTime, 0.03);
-    this.dryReverb.gain.setTargetAtTime(1 - wet * 0.15, this.ctx.currentTime, 0.03);
+    this.dryReverb.gain.setTargetAtTime(1 - wet * 0.25, this.ctx.currentTime, 0.03);
   }
 
   setEcho(amount: number) {
@@ -576,16 +583,22 @@ export class AudioEngine {
     // correlated copies of the same song sum well above 1.0 otherwise. The
     // output limiter catches the remainder without audible pumping.
     this.surroundDry.gain.setTargetAtTime(1 - a * 0.24, t, 0.06);
-    this.surroundStereoWet.gain.setTargetAtTime(a * 0.78, t, 0.06);
-    this.surroundHrtfWet.gain.setTargetAtTime(a * 0.3, t, 0.06);
+    // Ordinary left/right speakers cancel part of the HRTF path through
+    // cross-talk (each speaker leaks into the opposite ear), which made the
+    // right sweep noticeably weaker. Keep a little HRTF for headphones and
+    // let the equal-power StereoPanner carry the orbit on speakers.
+    this.surroundStereoWet.gain.setTargetAtTime(a * 0.95, t, 0.06);
+    this.surroundHrtfWet.gain.setTargetAtTime(a * 0.08, t, 0.06);
     // Stereo pan sweeps the full L/R range at maximum strength.
     this.surroundPanDepth.gain.setTargetAtTime(a, t, 0.06);
     // Behind (cosine = +1): lowpass closes from 12 kHz to 4 kHz and the wet
-    // copy drops by ~41%, so the source sounds like it moved behind you.
+    // copy drops by ~20%. A shallower dip keeps the rear sweep from being
+    // much quieter than the front, which read as a left/right imbalance when
+    // the 90-degree-shifted cosine lined up with the pan extremes.
     // Capping the floor at 4 kHz also keeps the modulated biquad away from
     // Nyquist, where it can ring and add its own crackle.
     this.surroundToneDepth.gain.setTargetAtTime(-a * 8000, t, 0.06);
-    this.surroundRearDepth.gain.setTargetAtTime(-a * 0.32, t, 0.06);
+    this.surroundRearDepth.gain.setTargetAtTime(-a * 0.2, t, 0.06);
     const speed = a > 0 ? 0.11 * (0.7 + a * 0.3) : 0;
     this.surroundOscX.frequency.setTargetAtTime(speed || 0.0001, t, 0.08);
     this.surroundOscZ.frequency.setTargetAtTime(speed || 0.0001, t, 0.08);
