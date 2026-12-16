@@ -4,7 +4,7 @@ import type { BeatFXApi } from './types';
 const api: BeatFXApi = {
   openFiles: () => ipcRenderer.invoke('dialog:openFiles'),
   openFolder: () => ipcRenderer.invoke('dialog:openFolder'),
-  readMeta: (path) => ipcRenderer.invoke('track:metadata', path),
+  readMeta: (path, maxCover) => ipcRenderer.invoke('track:metadata', path, maxCover),
   resolve: (path) => ipcRenderer.invoke('track:resolve', path),
   revealFile: (path) => ipcRenderer.invoke('file:reveal', path),
   scanPaths: (paths) => ipcRenderer.invoke('files:scan', paths),

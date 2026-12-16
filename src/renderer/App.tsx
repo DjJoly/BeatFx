@@ -1,10 +1,10 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Music2, FolderOpen, FileAudio2, Search, Play, Pause, SkipBack, SkipForward,
   Shuffle, Repeat, Repeat1, Volume2, SlidersHorizontal, Minus, Square, X,
   RotateCcw, Disc3, Waves, Zap, Moon, Radio, LoaderCircle, ListMusic, Trash2, ListX, FileText,
   AudioLines, Activity, Sparkles, Gauge, AudioWaveform, Wind, Repeat2, RadioTower, VolumeX, Hand,
-  Palette, ChevronDown, ChevronRight, Check, Sun, MessageSquare, Send,
+  Palette, ChevronDown, ChevronRight, Check, Sun, MessageSquare, Send, Github,
 } from 'lucide-react';
 import type { TrackMeta } from '../types';
 import { AudioEngine } from './audio/AudioEngine';
@@ -23,6 +23,46 @@ const hue = (text: string) => {
   return h;
 };
 
+// 曲目行独立 memo：播放进度每 250ms 触发顶层重渲染时，不再把整份曲库一起重画。
+type TrackRowProps = {
+  track: TrackMeta;
+  index: number;
+  active: boolean;
+  menuTarget: boolean;
+  onPlay: (index: number) => void;
+  onPrefetch: (track: TrackMeta) => void;
+  onContextMenu: (event: React.MouseEvent, path: string) => void;
+};
+const TrackRow = memo(function TrackRow({
+  track, index, active, menuTarget, onPlay, onPrefetch, onContextMenu,
+}: TrackRowProps) {
+  const h = hue(track.title);
+  return (
+    <button
+      className={`track-row ${active ? 'active' : ''} ${menuTarget ? 'menu-target' : ''}`}
+      onClick={() => onPlay(index)}
+      onPointerEnter={() => onPrefetch(track)}
+      onContextMenu={(event) => onContextMenu(event, track.path)}
+      title="右键可打开所在位置或移出列表"
+    >
+      <span
+        className="track-cover"
+        style={track.cover
+          ? { backgroundImage: `url(${track.cover})` }
+          : { background: `linear-gradient(135deg, hsl(${h} 75% 52%), hsl(${(h + 70) % 360} 75% 42%))` }}
+      >
+        {!track.cover && <Music2 size={16} />}
+      </span>
+      <span className="track-info">
+        <span className="track-title">{track.title}</span>
+        <span className="track-artist">{track.artist || track.album || '未知歌手'}</span>
+      </span>
+      <span className="track-duration">{fmt(track.duration)}</span>
+      {active && <span className="playing-dot" />}
+    </button>
+  );
+});
+
 // 取歌曲所属文件夹；老曲库条目没有 folder 字段时从路径推算（兼容 / 与 \ 分隔符）。
 const folderOf = (track: TrackMeta): string => {
   if (track.folder) return track.folder;
@@ -40,7 +80,7 @@ const noEchoWithSurround = (fx: EffectsState): EffectsState =>
 type Theme = 'dark' | 'light';
 const THEMES: { id: Theme; label: string; icon: typeof Moon }[] = [
   { id: 'dark', label: '经典深色', icon: Moon },
-  { id: 'light', label: '白天全白', icon: Sun },
+  { id: 'light', label: '纯净白昼', icon: Sun },
 ];
 const readTheme = (): Theme => {
   try {
@@ -109,54 +149,78 @@ function WaveMark({ size = 15 }: { size?: number }) {
   );
 }
 
-function Visualizer({ engine, playing }: { engine: AudioEngine; playing: boolean }) {
+function Visualizer({ engine, playing, theme }: { engine: AudioEngine; playing: boolean; theme: string }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
     let raf = 0;
+    let lastFrame = 0;
+    let gradient: CanvasGradient | null = null;
+    let lastW = 0;
+    let lastH = 0;
+    // 恢复最初上传 GitHub 那版的观感：64 根柱子 + 3px 间距 + 圆角 + 动态透明度。
+    // 仅保留渐变缓存与 alpha:false 画布的性能优化，视觉参数与原版一致。
+    const bars = 64;
+    const gap = 3;
 
-    const draw = () => {
+    const draw = (now: number) => {
+      raf = requestAnimationFrame(draw);
+      // 跟随屏幕刷新率约 60fps（16ms），仅在页面隐藏时跳过
+      if (now - lastFrame < 16 || document.hidden) return;
+      lastFrame = now;
+
       const dpr = window.devicePixelRatio || 1;
       const w = canvas.clientWidth;
       const h = canvas.clientHeight;
+      if (w === 0 || h === 0) return;
       if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
         canvas.width = Math.floor(w * dpr);
         canvas.height = Math.floor(h * dpr);
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = '#0b0b11';
+      ctx.fillRect(0, 0, w, h);
+      if (theme === 'light') {
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, w, h);
+      }
+
+      // 渐变按尺寸缓存，不再每帧重建
+      if (!gradient || w !== lastW || h !== lastH) {
+        gradient = ctx.createLinearGradient(0, h, 0, 0);
+        gradient.addColorStop(0, '#25f4ee');
+        gradient.addColorStop(0.55, '#7b5cff');
+        gradient.addColorStop(1, '#fe2c55');
+        lastW = w;
+        lastH = h;
+      }
+      ctx.fillStyle = gradient;
 
       // 未播放时不触碰音频引擎，避免启动时就构建音频图（混响脉冲等重计算）
       const data = playing ? engine.frequencyData() : EMPTY_SPECTRUM;
-      const bars = 64;
-      const gap = 3;
       const barW = Math.max(2, (w - gap * (bars - 1)) / bars);
-      const gradient = ctx.createLinearGradient(0, h, 0, 0);
-      gradient.addColorStop(0, '#25f4ee');
-      gradient.addColorStop(0.55, '#7b5cff');
-      gradient.addColorStop(1, '#fe2c55');
-      ctx.fillStyle = gradient;
-
+      const maxBin = Math.min(data.length, 700);
+      const idle = Date.now() / 600;
       for (let i = 0; i < bars; i++) {
-        const idx = Math.floor(Math.pow(i / bars, 1.6) * Math.min(data.length, 700));
-        const raw = playing ? data[idx] / 255 : 0.04 + 0.03 * Math.sin(i * 0.5 + Date.now() / 600);
+        const idx = Math.floor(Math.pow(i / bars, 1.6) * maxBin);
+        const raw = playing ? data[idx] / 255 : 0.04 + 0.03 * Math.sin(i * 0.5 + idle);
         const barH = Math.max(3, Math.pow(raw, 1.3) * (h - 8));
         const x = i * (barW + gap);
+        // 原版的动态透明度：弱音柱更淡、强音柱更亮，层次感来自这里。
         ctx.globalAlpha = 0.35 + raw * 0.65;
         ctx.beginPath();
         ctx.roundRect(x, h - barH, barW, barH, Math.min(3, barW / 2));
         ctx.fill();
       }
       ctx.globalAlpha = 1;
-      raf = requestAnimationFrame(draw);
     };
-    draw();
+    raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
-  }, [engine, playing]);
+  }, [engine, playing, theme]);
 
   return <canvas ref={canvasRef} className="visualizer" />;
 }
@@ -187,6 +251,10 @@ export default function App() {
   const engine = engineRef.current;
 
   const [tracks, setTracks] = useState<TrackMeta[]>([]);
+  // 始终指向最新曲库：关闭窗口时防抖定时器可能尚未触发，
+  // 靠这个 ref 在退出前同步落盘，避免"关掉再开列表空了"。
+  const tracksRef = useRef<TrackMeta[]>(tracks);
+  tracksRef.current = tracks;
   const [current, setCurrent] = useState<number | null>(null);
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -208,13 +276,15 @@ export default function App() {
   const [version, setVersion] = useState('');
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
-  const [feedbackType, setFeedbackType] = useState('问题反馈（Bug）');
   const [feedbackDetail, setFeedbackDetail] = useState('');
-  const [feedbackContact, setFeedbackContact] = useState('');
   const [sendingFeedback, setSendingFeedback] = useState(false);
   const [showLyrics, setShowLyrics] = useState(false);
+  const [largeCover, setLargeCover] = useState<string | undefined>();
   const [pendingPlayPath, setPendingPlayPath] = useState<string | null>(null);
-  const [contextMenu, setContextMenu] = useState<{ path: string; x: number; y: number; confirmClear?: boolean } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    path?: string; folder?: string; x: number; y: number;
+    confirmClear?: boolean; confirmFolderClear?: boolean;
+  } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [lyricEditor, setLyricEditor] = useState<{ path: string; title: string } | null>(null);
   const [lyricDraft, setLyricDraft] = useState('');
@@ -263,6 +333,9 @@ export default function App() {
   });
   const dragDepth = useRef(0);
   const lyricBoxRef = useRef<HTMLDivElement>(null);
+  const trackListRef = useRef<HTMLDivElement>(null);
+  const autoFocusKeyRef = useRef<string | null>(null);
+  const userScrollingUntilRef = useRef(0);
   const hydrated = useRef(false);
   const currentRef = useRef(current);
   currentRef.current = current;
@@ -382,15 +455,48 @@ export default function App() {
   }, [djToggle, toggleDj, releaseAllMomentary]);
   // 曲库写入防抖：后台补全元数据时每批都会更新 tracks，若每次都同步
   // JSON.stringify + setItem 整个曲库，主线程会被反复卡住。合并到 600ms 一次。
+  // 关键修复：合并只针对运行期；窗口关闭/页面隐藏时改用 beforeunload 同步落盘，
+  // 以防最后一次变更（尤其是分批补全的尾巴）被 clearTimeout 丢弃导致曲库丢失。
   const saveTimer = useRef<number | undefined>(undefined);
+  // 记录上一次已落盘的曲库引用。每次 setTracks 都会产生新数组，因此引用相同
+  // 代表曲库没有变化。关闭窗口时若引用未变，直接跳过写入——beforeunload 里
+  // 无条件 JSON.stringify 整份曲库 + 所有封面 base64（可达数 MB）会阻塞主线程，
+  // 造成"点关闭按钮有延迟"。真正有未保存变更时才同步落盘，兼顾不丢数据。
+  const persistedRef = useRef<TrackMeta[] | null>(null);
+  const persistLibrary = useCallback((list: TrackMeta[]) => {
+    if (list === persistedRef.current) return; // 没有变更，避免重复序列化大封面
+    // 曲目元数据与封面分离存储。封面 base64 单首可达数 KB，几百首就能撑爆
+    // localStorage 约 5MB 配额；旧逻辑超限时把 cover 全删掉写回，导致重启后
+    // 封面全丢。现在元数据单独存（极小、几乎不会超限），封面单独存；封面
+    // 写不下时保留上一份成功写入的缓存，绝不清空已有封面。
+    const meta = list.map(({ cover, ...rest }) => rest);
+    try { localStorage.setItem('beatfx.library', JSON.stringify(meta)); } catch { /* storage disabled */ }
+    const covers: Record<string, string> = {};
+    for (const t of list) if (t.cover) covers[t.path] = t.cover;
+    try {
+      localStorage.setItem('beatfx.covers', JSON.stringify(covers));
+    } catch {
+      // 封面缓存超配额：保留上一份 beatfx.covers，不覆盖、不清空。
+    }
+    persistedRef.current = list;
+  }, []);
   useEffect(() => {
     if (!hydrated.current) return;
     window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(() => {
-      try { localStorage.setItem('beatfx.library', JSON.stringify(tracks)); } catch { /* quota/disabled */ }
-    }, 600);
+    saveTimer.current = window.setTimeout(() => persistLibrary(tracks), 600);
     return () => window.clearTimeout(saveTimer.current);
-  }, [tracks]);
+  }, [tracks, persistLibrary]);
+  // 关闭窗口 / 切到后台时强制同步落盘（localStorage.setItem 是同步的，退出前一定写完）。
+  useEffect(() => {
+    const flush = () => { if (hydrated.current) persistLibrary(tracksRef.current); };
+    window.addEventListener('beforeunload', flush);
+    const onHide = () => { if (document.visibilityState === 'hidden') flush(); };
+    document.addEventListener('visibilitychange', onHide);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', onHide);
+    };
+  }, [persistLibrary]);
   useEffect(() => {
     if (!hydrated.current) return;
     localStorage.setItem('beatfx.effects', JSON.stringify(effects));
@@ -513,15 +619,10 @@ export default function App() {
     setSendingFeedback(true);
     setStatus('正在发送反馈…');
     try {
-      const result = await window.beatfx.sendFeedback({
-        type: feedbackType,
-        detail,
-        contact: feedbackContact.trim(),
-      });
+      const result = await window.beatfx.sendFeedback({ detail });
       if (result.ok) {
         setStatus('反馈已发送，感谢你的意见');
         setFeedbackDetail('');
-        setFeedbackContact('');
         setFeedbackOpen(false);
       } else {
         setStatus(`发送失败：${result.error || '未知错误'}`);
@@ -555,23 +656,36 @@ export default function App() {
       engine.on('error', () => setStatus('音频解码失败，请尝试其他格式或文件')),
     ];
     window.beatfx.getVersion().then(setVersion).catch(() => undefined);
-    // 空闲时预热音频图（节点 + 卷积脉冲生成），首次点歌不再现场构建。
-    const warmId = window.setTimeout(() => engine.warmup(), 800);
+    // 音频图预热要生成约 23 万个卷积采样点，放在启动早期会和首屏/曲库恢复抢主线程。
+    // 推迟到 3 秒后用 idle 回调执行，窗口起来后先保证交互顺滑。
+    let warmId = 0;
+    const scheduleWarm = () => {
+      const w = window as typeof window & { requestIdleCallback?: (cb: () => void) => number };
+      if (w.requestIdleCallback) w.requestIdleCallback(() => engine.warmup());
+      else engine.warmup();
+    };
+    warmId = window.setTimeout(scheduleWarm, 3000);
     window.beatfx.onFilesDropped((paths) => { addPaths(paths); });
     window.beatfx.onFilesOpen((paths) => { fastOpenAndPlay(paths); });
 
     try {
       const savedTracks = JSON.parse(localStorage.getItem('beatfx.library') || '[]') as TrackMeta[];
       const savedEffects = JSON.parse(localStorage.getItem('beatfx.effects') || 'null') as EffectsState | null;
+      let savedCovers: Record<string, string> = {};
+      try { savedCovers = JSON.parse(localStorage.getItem('beatfx.covers') || '{}') as Record<string, string>; } catch { /* ignore */ }
       if (Array.isArray(savedTracks) && savedTracks.length) {
-        setTracks(savedTracks);
-        // Old builds saved a broken cover string (comma-separated bytes) or none at all.
-        // Re-read those tracks in the background so covers and lyrics appear after an upgrade.
-        const stale = savedTracks.filter((t) => !t.cover || /^data:[^;]+;base64,\d+[,.]/.test(t.cover));
-        if (stale.length) {
-          // 分批补封面，避免启动时一次性并发几百个 readMeta 拖慢冷启动。
+        // 合并封面：优先独立封面缓存，兼容旧版内嵌在曲目里的 cover。
+        const merged = savedTracks.map((t) => ({ ...t, cover: savedCovers[t.path] ?? t.cover }));
+        setTracks(merged);
+        // 旧版坏封面串（逗号分隔字节）在升级后补一次即可。关键：很多曲目本身
+        // 根本没有封面，若每次启动都重扫，readMeta 会逐首读盘+解析，几百首就是
+        // 几分钟的卡顿，而且补完还是空的、下次照样重扫——这正是"卡几分钟"的元凶。
+        // 用一次性标记：升级后只补这一轮，之后冷启动零磁盘 IO。
+        const staleKey = 'beatfx.coverfix.v2';
+        const stale = merged.filter((t) => !t.cover || /^data:[^;]+;base64,\d+[,.]/.test(t.cover));
+        if (stale.length && !localStorage.getItem(staleKey)) {
           const refreshStale = async () => {
-            const BATCH = 8;
+            const BATCH = 4;
             for (let i = 0; i < stale.length; i += BATCH) {
               const batch = stale.slice(i, i + BATCH);
               const refreshed = await Promise.all(batch.map((t) => window.beatfx.readMeta(t.path).catch(() => null)));
@@ -580,10 +694,13 @@ export default function App() {
                 if (meta) updates.set(batch[j].path, { ...meta, lyrics: batch[j].lyrics ?? meta.lyrics });
               });
               if (updates.size) setTracks((old) => old.map((t) => updates.get(t.path) ?? t));
-              await new Promise<void>((r) => setTimeout(r, 0));
+              // 每批之间让出足够时间，保证列表滚动/按钮交互始终跟手。
+              await new Promise<void>((r) => setTimeout(r, 40));
             }
+            localStorage.setItem(staleKey, '1');
           };
-          void refreshStale();
+          // 首屏显示、交互恢复后再开始补，避免和冷启动抢主线程。
+          window.setTimeout(() => void refreshStale(), 2000);
         }
       }
       if (savedEffects) setEffects(noEchoWithSurround({ ...DEFAULT_EFFECTS, ...savedEffects }));
@@ -792,6 +909,29 @@ export default function App() {
     setStatus(`已清空播放列表（${count} 首），原文件未删除`);
   }, [tracks.length, engine]);
 
+  // 移出某个文件夹里的所有歌曲（仅动播放列表，不删原文件）。
+  const removeFolder = useCallback((folder: string) => {
+    const removePaths = new Set(tracks.filter((t) => folderOf(t) === folder).map((t) => t.path));
+    if (!removePaths.size) return;
+    const count = removePaths.size;
+    const playingRemoved = current !== null && removePaths.has(tracks[current].path);
+    if (playingRemoved) {
+      engine.pause();
+      setPlaying(false);
+      setCurrent(null);
+      setTime(0);
+      setDuration(0);
+    } else if (current !== null) {
+      // 当前歌曲还在：修正它在过滤后列表里的下标。
+      const shift = tracks.slice(0, current).filter((t) => removePaths.has(t.path)).length;
+      setCurrent(current - shift);
+    }
+    setTracks((old) => old.filter((t) => !removePaths.has(t.path)));
+    setPendingPlayPath((p) => (p && removePaths.has(p) ? null : p));
+    setContextMenu(null);
+    setStatus(`已从列表移出「${folderLabel(folder)}」的 ${count} 首，原文件未删除`);
+  }, [tracks, current, engine]);
+
   const openLyricEditor = useCallback((path: string) => {
     const track = tracks.find((t) => t.path === path);
     if (!track) return;
@@ -840,8 +980,22 @@ export default function App() {
     const width = 216;
     const height = 214;
     setContextMenu({
-      path,
-      confirmClear: false,
+      path, folder: undefined,
+      confirmClear: false, confirmFolderClear: false,
+      x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
+      y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
+    });
+  }, []);
+
+  // 右键左侧文件夹标题：提供整夹移出 / 清空（只操作列表，不删原文件）。
+  const openFolderMenu = useCallback((event: React.MouseEvent, folder: string) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const width = 216;
+    const height = 168;
+    setContextMenu({
+      path: undefined, folder,
+      confirmClear: false, confirmFolderClear: false,
       x: Math.max(8, Math.min(event.clientX, window.innerWidth - width - 8)),
       y: Math.max(8, Math.min(event.clientY, window.innerHeight - height - 8)),
     });
@@ -998,17 +1152,24 @@ export default function App() {
   }, [tracks, query]);
   const searching = query.trim().length > 0;
 
+  // 曲目在原始曲库中的下标（搜索过滤后仍需用真实下标播放）
+  const trackIndexByIdentity = useMemo(
+    () => new Map(tracks.map((track, index) => [track.path, index] as const)),
+    [tracks],
+  );
+
   // 按文件夹分组，保持曲库添加顺序（每个文件夹内也按加入顺序），便于折叠/展开。
   const folderGroups = useMemo(() => {
-    const map = new Map<string, TrackMeta[]>();
+    const map = new Map<string, { track: TrackMeta; index: number }[]>();
     for (const track of filtered) {
       const folder = folderOf(track);
+      const item = { track, index: trackIndexByIdentity.get(track.path) ?? 0 };
       const list = map.get(folder);
-      if (list) list.push(track);
-      else map.set(folder, [track]);
+      if (list) list.push(item);
+      else map.set(folder, [item]);
     }
     return [...map.entries()].map(([folder, items]) => ({ folder, items }));
-  }, [filtered]);
+  }, [filtered, trackIndexByIdentity]);
 
   const toggleFolder = (folder: string) => {
     setCollapsedFolders((prev) => {
@@ -1019,12 +1180,28 @@ export default function App() {
     });
   };
 
-  // 随机播放 / 自动下一首后，让左侧列表真正"跳到"当前歌曲：
-  // 若它所在的文件夹被折叠则自动展开，并把列表滚动到该行。
+  // 用户主动滚轮/触摸滚动后，短时间内不要再把列表拽回当前歌曲
   useEffect(() => {
-    if (current === null) return;
+    const list = trackListRef.current;
+    if (!list) return;
+    const suppress = () => { userScrollingUntilRef.current = Date.now() + 1400; };
+    list.addEventListener('wheel', suppress, { passive: true });
+    list.addEventListener('touchmove', suppress, { passive: true });
+    return () => {
+      list.removeEventListener('wheel', suppress);
+      list.removeEventListener('touchmove', suppress);
+    };
+  }, []);
+
+  // 仅当"当前歌曲真的换了"才自动展开其文件夹并滚动到它。
+  // 后台补元数据会频繁更新 tracks，不能让这种更新触发回弹。
+  useEffect(() => {
+    if (current === null) { autoFocusKeyRef.current = null; return; }
     const track = tracks[current];
     if (!track) return;
+    const key = `${track.path}|${searching ? 'search' : 'library'}`;
+    if (autoFocusKeyRef.current === key) return;
+    autoFocusKeyRef.current = key;
     if (!searching) {
       const folder = folderOf(track);
       setCollapsedFolders((prev) => {
@@ -1035,7 +1212,8 @@ export default function App() {
       });
     }
     const timer = window.setTimeout(() => {
-      const list = document.querySelector<HTMLElement>('.track-list');
+      if (Date.now() < userScrollingUntilRef.current) return;
+      const list = trackListRef.current;
       const active = list?.querySelector<HTMLElement>('.track-row.active');
       if (!list || !active) return;
       const listRect = list.getBoundingClientRect();
@@ -1047,6 +1225,17 @@ export default function App() {
   }, [current, searching, tracks]);
 
   const currentTrack = current !== null ? tracks[current] : null;
+  // 曲库里只存 160px 小图；主封面按需读 420px 大图，且只放内存不落盘。
+  useEffect(() => {
+    let cancelled = false;
+    setLargeCover(undefined);
+    const path = currentTrack?.path;
+    if (!path) return;
+    window.beatfx.readMeta(path, 420)
+      .then((meta) => { if (!cancelled && meta.cover) setLargeCover(meta.cover); })
+      .catch(() => undefined);
+    return () => { cancelled = true; };
+  }, [currentTrack?.path]);
   const lyricLines = useMemo(() => parseLyrics(currentTrack?.lyrics), [currentTrack?.lyrics]);
   const activeLine = useMemo(() => {
     let index = -1;
@@ -1065,36 +1254,22 @@ export default function App() {
     if (el) box.scrollTo({ top: el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2, behavior: 'smooth' });
   }, [activeLine, showLyrics]);
 
-  const renderTrack = (track: TrackMeta) => {
-    const realIndex = tracks.indexOf(track);
-    const active = realIndex === current;
-    const h = hue(track.title);
-    return (
-      <button
-        key={track.path}
-        className={`track-row ${active ? 'active' : ''} ${contextMenu?.path === track.path ? 'menu-target' : ''}`}
-        onClick={() => playIndex(realIndex)}
-        onPointerEnter={() => prefetchTrack(track)}
-        onContextMenu={(event) => openTrackMenu(event, track.path)}
-        title="右键可打开所在位置或移出列表"
-      >
-        <span
-          className="track-cover"
-          style={track.cover
-            ? { backgroundImage: `url(${track.cover})` }
-            : { background: `linear-gradient(135deg, hsl(${h} 75% 52%), hsl(${(h + 70) % 360} 75% 42%))` }}
-        >
-          {!track.cover && <Music2 size={16} />}
-        </span>
-        <span className="track-info">
-          <span className="track-title">{track.title}</span>
-          <span className="track-artist">{track.artist || track.album || '未知歌手'}</span>
-        </span>
-        <span className="track-duration">{fmt(track.duration)}</span>
-        {active && <span className="playing-dot" />}
-      </button>
-    );
-  };
+  const renderTrack = ({ track, index }: { track: TrackMeta; index: number }) => (
+    <TrackRow
+      key={track.path}
+      track={track}
+      index={index}
+      active={index === current}
+      menuTarget={contextMenu?.path === track.path}
+      onPlay={playIndex}
+      onPrefetch={prefetchTrack}
+      onContextMenu={openTrackMenu}
+    />
+  );
+  const renderFilteredTrack = (track: TrackMeta) => renderTrack({
+    track,
+    index: trackIndexByIdentity.get(track.path) ?? 0,
+  });
 
   const progress = duration > 0 ? (time / duration) * 100 : 0;
   const update = (patch: Partial<EffectsState>) => {
@@ -1186,7 +1361,7 @@ export default function App() {
             <Search size={15} />
             <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索歌曲、歌手、专辑" />
           </div>
-          <div className="track-list">
+          <div className="track-list" ref={trackListRef}>
             {filtered.length === 0 && (
               <div className="empty-library">
                 <Disc3 size={42} />
@@ -1195,16 +1370,17 @@ export default function App() {
               </div>
             )}
             {searching
-              ? filtered.map(renderTrack)
+              ? filtered.map(renderFilteredTrack)
               : folderGroups.map(({ folder, items }) => {
                 const collapsed = collapsedFolders.has(folder);
-                const activeInGroup = items.some((t) => tracks.indexOf(t) === current);
+                const activeInGroup = items.some((item) => item.index === current);
                 return (
                   <div className="folder-group" key={folder}>
                     <button
                       className={`folder-head ${collapsed ? 'collapsed' : ''} ${activeInGroup ? 'has-active' : ''}`}
                       onClick={() => toggleFolder(folder)}
-                      title={folder}
+                      onContextMenu={(event) => openFolderMenu(event, folder)}
+                      title={`${folder}（右键可移出该文件夹或清空列表）`}
                     >
                       <ChevronRight size={14} className="folder-chevron" />
                       <FolderOpen size={15} />
@@ -1253,11 +1429,11 @@ export default function App() {
             <div className="cover-wrap">
               <div
                 className="cover-large"
-                style={currentTrack?.cover
-                  ? { backgroundImage: `url(${currentTrack.cover})` }
+                style={largeCover || currentTrack?.cover
+                  ? { backgroundImage: `url(${largeCover || currentTrack?.cover})` }
                   : { background: `linear-gradient(145deg, hsl(${hue(currentTrack?.title || 'BeatFX')} 72% 48%), hsl(${(hue(currentTrack?.title || 'BeatFX') + 80) % 360} 72% 30%))` }}
               >
-                {!currentTrack?.cover && <Disc3 size={78} strokeWidth={1.2} />}
+                {!largeCover && !currentTrack?.cover && <Disc3 size={78} strokeWidth={1.2} />}
                 {loading && <div className="cover-loading"><LoaderCircle size={30} className="spin" /></div>}
               </div>
             </div>
@@ -1279,7 +1455,7 @@ export default function App() {
             </div>
           </div>
 
-          <Visualizer engine={engine} playing={playing} />
+          <Visualizer engine={engine} playing={playing} theme={theme} />
 
           <div className="progress-area">
             <span className="time">{fmt(time)}</span>
@@ -1321,7 +1497,7 @@ export default function App() {
               disabled={checkingUpdate} title="检查 GitHub 发布页是否有新版本">
               {checkingUpdate ? '检查中…' : '检查更新'}
             </button>
-            <button className="check-update" onClick={() => setFeedbackOpen(true)} title="提交问题或建议，无需注册账号">
+            <button className="check-update" onClick={() => setFeedbackOpen(true)} title="把你的意见直接发送给作者">
               反馈意见
             </button>
           </div>
@@ -1436,7 +1612,30 @@ export default function App() {
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onMouseDown={(event) => event.stopPropagation()}
         >
-          {contextMenu.confirmClear ? (
+          {contextMenu.folder !== undefined ? (
+            contextMenu.confirmFolderClear ? (
+              <>
+                <div className="menu-warning">确定清空全部 {tracks.length} 首歌曲？</div>
+                <div className="menu-actions">
+                  <button className="ghost"
+                    onClick={() => setContextMenu((m) => (m ? { ...m, confirmFolderClear: false } : null))}>取消</button>
+                  <button className="danger solid" onClick={clearLibrary}>确认清空</button>
+                </div>
+                <div className="menu-note">只清空播放列表，不会删除原文件</div>
+              </>
+            ) : (
+              <>
+                <button role="menuitem" className="danger" onClick={() => removeFolder(contextMenu.folder!)}>
+                  <Trash2 size={15} /> 移出当前文件夹
+                </button>
+                <button role="menuitem" className="danger" onClick={() =>
+                  setContextMenu((m) => (m ? { ...m, confirmFolderClear: true } : null))}>
+                  <ListX size={15} /> 清空列表
+                </button>
+                <div className="menu-note">仅移出播放列表，不会删除原文件</div>
+              </>
+            )
+          ) : contextMenu.confirmClear ? (
             <>
               <div className="menu-warning">确定清空全部 {tracks.length} 首歌曲？</div>
               <div className="menu-actions">
@@ -1448,13 +1647,13 @@ export default function App() {
             </>
           ) : (
             <>
-              <button role="menuitem" onClick={() => revealTrack(contextMenu.path)}>
+              <button role="menuitem" onClick={() => revealTrack(contextMenu.path!)}>
                 <FolderOpen size={15} /> 打开歌曲所在位置
               </button>
-              <button role="menuitem" onClick={() => openLyricEditor(contextMenu.path)}>
+              <button role="menuitem" onClick={() => openLyricEditor(contextMenu.path!)}>
                 <FileText size={15} /> 编辑歌词
               </button>
-              <button role="menuitem" className="danger" onClick={() => removeTrack(contextMenu.path)}>
+              <button role="menuitem" className="danger" onClick={() => removeTrack(contextMenu.path!)}>
                 <Trash2 size={15} /> 从列表移除
               </button>
               <button role="menuitem" className="danger" onClick={() =>
@@ -1512,30 +1711,18 @@ export default function App() {
               </div>
               <button className="modal-close" onClick={() => setFeedbackOpen(false)} title="关闭"><X size={16} /></button>
             </div>
-            <div className="feedback-help">无需注册账号，填写后直接发送给作者。你的意见会被认真阅读。</div>
-            <div className="feedback-types">
-              {['问题反馈（Bug）', '功能建议', '其他'].map((t) => (
-                <button key={t} className={feedbackType === t ? 'active' : ''}
-                  onClick={() => setFeedbackType(t)}>{t}</button>
-              ))}
-            </div>
+            <div className="feedback-help">你的意见会被认真阅读。</div>
             <textarea
               className="feedback-input"
               value={feedbackDetail}
               onChange={(event) => setFeedbackDetail(event.target.value)}
-              placeholder={'请描述你遇到的问题或希望新增的功能…\n\n如果是 Bug，建议附上操作步骤。'}
+              placeholder={'写下你的意见、遇到的问题或希望新增的功能…'}
               autoFocus
             />
-            <input
-              className="feedback-contact"
-              type="text"
-              value={feedbackContact}
-              onChange={(event) => setFeedbackContact(event.target.value)}
-              placeholder="联系方式（选填，邮箱或 QQ，方便回复你）"
-            />
-            <div className="feedback-meta">发送时会自动附带 BeatFX 版本与系统信息，帮助定位问题。</div>
             <div className="modal-actions">
-              <button onClick={() => window.beatfx.openFeedback()}>用 GitHub 提交</button>
+              <button onClick={() => window.beatfx.openFeedback()} title="在 GitHub 上提交（需账号）">
+                <Github size={13} /> 用 GitHub 提交
+              </button>
               <button className="primary" onClick={submitFeedback} disabled={sendingFeedback}>
                 <Send size={13} /> {sendingFeedback ? '发送中…' : '发送反馈'}
               </button>

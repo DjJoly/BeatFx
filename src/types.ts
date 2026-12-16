@@ -36,9 +36,7 @@ export interface UpdateInfo {
 }
 
 export interface FeedbackPayload {
-  type: string;
   detail: string;
-  contact: string;
 }
 
 export interface FeedbackResult {
@@ -49,7 +47,7 @@ export interface FeedbackResult {
 export interface BeatFXApi {
   openFiles(): Promise<OpenResult>;
   openFolder(): Promise<OpenResult>;
-  readMeta(path: string): Promise<TrackMeta>;
+  readMeta(path: string, maxCover?: number): Promise<TrackMeta>;
   resolve(path: string): Promise<string>;
   revealFile(path: string): Promise<RevealResult>;
   scanPaths(paths: string[]): Promise<string[]>;

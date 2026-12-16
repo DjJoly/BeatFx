@@ -132,6 +132,7 @@
     },
     "nsis": {
       "oneClick": false,
+      "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "language": "2052",
       "installerLanguages": [

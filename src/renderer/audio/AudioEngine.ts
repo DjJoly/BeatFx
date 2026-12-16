@@ -143,7 +143,14 @@ export class AudioEngine {
 
   /** Build the Web Audio graph ahead of the first click so playback isn't delayed. */
   warmup() {
-    try { this.buildGraph(); } catch { /* will retry on first play */ }
+    try {
+      this.buildGraph();
+      // 长卷积脉冲约 23 万个采样点，同步生成会卡住启动。放到 warmup（idle 阶段）
+      // 再做，且只生成一次，避免挂载时 applyEffects → setReverb → buildGraph 卡首屏。
+      if (this.graphReady && this.convolver.buffer && this.convolver.buffer.length < 100) {
+        this.convolver.buffer = makeImpulse(this.ctx, 2.6, 1.8);
+      }
+    } catch { /* will retry on first play */ }
   }
 
   constructor() {
@@ -184,7 +191,8 @@ export class AudioEngine {
     this.high.frequency.value = 4200;
 
     this.convolver = ctx.createConvolver();
-    this.convolver.buffer = makeImpulse(ctx, 2.6, 1.8);
+    // 用 1 帧空 buffer 占位，真正的长脉冲推迟到 warmup() 的 idle 阶段生成。
+    this.convolver.buffer = ctx.createBuffer(2, 1, ctx.sampleRate);
     this.dryReverb = ctx.createGain();
     this.wetReverb = ctx.createGain();
     this.wetReverb.gain.value = 0;

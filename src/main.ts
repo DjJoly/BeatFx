@@ -15,22 +15,13 @@ const ISSUES_URL = `https://github.com/${GITHUB_REPO}/issues/new/choose`;
 // 用户填写反馈后经 formsubmit.co 免费转发，实时到达收件箱。
 const FEEDBACK_ENDPOINT = '0c68afbd757ba2fbc5b10437b9a23481';
 
-// 反馈入口：打开 GitHub 新建 issue，预填模板并带上版本/系统信息，便于后续自动归类处理。
+// GitHub 提交入口：打开新建 issue 页，供愿意用 GitHub 账号提交的用户使用。
 function buildFeedbackUrl(): string {
   const os = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : process.platform;
   const body = [
-    '### 反馈类型',
-    '- [ ] 问题反馈（Bug）',
-    '- [ ] 功能建议',
-    '- [ ] 其他',
+    '### 你的意见',
+    '请描述你遇到的问题或希望新增的功能：',
     '',
-    '### 详细描述',
-    '请说明你遇到的问题或希望新增的功能：',
-    '',
-    '',
-    '### 复现步骤（Bug 请填写）',
-    '1. ',
-    '2. ',
     '',
     '---',
     `版本：v${app.getVersion()}`,
@@ -39,15 +30,12 @@ function buildFeedbackUrl(): string {
   return `https://github.com/${GITHUB_REPO}/issues/new?body=${encodeURIComponent(body)}`;
 }
 
-// 把用户反馈经 formsubmit.co 免费转发到收件邮箱，无需注册、实时到达。
+// 把用户意见经 formsubmit.co 免费转发到作者邮箱，无需注册、实时到达。
 async function sendFeedback(payload: FeedbackPayload): Promise<FeedbackResult> {
   const os = process.platform === 'darwin' ? 'macOS' : process.platform === 'win32' ? 'Windows' : process.platform;
   const body = JSON.stringify({
-    _subject: `BeatFX 反馈 · ${payload.type}`,
-    _replyto: payload.contact || '未提供',
-    反馈类型: payload.type,
-    联系方式: payload.contact || '未提供',
-    反馈内容: payload.detail,
+    _subject: 'BeatFX 意见反馈',
+    意见内容: payload.detail,
     版本: `v${app.getVersion()}`,
     系统: os,
   });
@@ -776,16 +764,16 @@ function oggCover(buf: Buffer): EmbeddedCover | undefined {
 }
 
 /**
- * 把任意来源的封面字节压成 ~160px 的 JPEG data URL。
- * 原图常有 1~8MB，几千首歌累积起来会让 localStorage 和 IPC 传输爆炸，
- * 是导入大文件夹卡黑屏的主因。缩略图只有十几 KB，UI 里封面也就 40~80px，
- * 160px 足够清晰。返回 undefined 表示压缩失败，调用方保留原图。
+ * 把任意来源的封面字节压成缩略图 data URL。
+ * 默认 160px 用于列表/持久化（原图 1~8MB 会把 localStorage 和 IPC 撑爆）；
+ * 当前播放曲目可按需请求 420px 大图，仅在内存中保存，不写进曲库。
+ * 返回 undefined 表示压缩失败，调用方保留原图。
  */
-function shrinkCover(bytes: Buffer): string | undefined {
+function shrinkCover(bytes: Buffer, size = 160): string | undefined {
   try {
     const img = nativeImage.createFromBuffer(bytes);
     if (img.isEmpty()) return undefined;
-    const thumb = img.resize({ width: 160, height: 160, quality: 'good' });
+    const thumb = img.resize({ width: size, height: size, quality: 'good' });
     const png = thumb.toPNG();
     return `data:image/png;base64,${png.toString('base64')}`;
   } catch {
@@ -807,7 +795,7 @@ function readEmbeddedCoverFast(filePath: string): EmbeddedCover | undefined {
   }
 }
 
-function readExternalCover(filePath: string): string | undefined {
+function readExternalCover(filePath: string, size = 160): string | undefined {
   try {
     const dir = path.dirname(filePath);
     const base = path.basename(filePath, path.extname(filePath));
@@ -837,7 +825,7 @@ function readExternalCover(filePath: string): string | undefined {
       const mime = ext === '.png' ? 'image/png'
         : ext === '.webp' ? 'image/webp'
         : ext === '.jpeg' ? 'image/jpeg' : 'image/jpeg';
-      return shrinkCover(raw) ?? `data:${mime};base64,${raw.toString('base64')}`;
+      return shrinkCover(raw, size) ?? `data:${mime};base64,${raw.toString('base64')}`;
     }
   } catch {
     // Cover is optional.
@@ -977,7 +965,7 @@ function transcode(input: string, output: string): Promise<void> {
   });
 }
 
-ipcMain.handle('track:metadata', async (_event, filePath: string): Promise<TrackMeta> => {
+ipcMain.handle('track:metadata', async (_event, filePath: string, maxCover = 160): Promise<TrackMeta> => {
   const ext = path.extname(filePath).toLowerCase();
   const base = path.basename(filePath, ext);
   let title = base;
@@ -1004,8 +992,8 @@ ipcMain.handle('track:metadata', async (_event, filePath: string): Promise<Track
       const bytes = Buffer.isBuffer(picture.data)
         ? picture.data
         : Buffer.from(picture.data.buffer ?? picture.data, picture.data.byteOffset ?? 0, picture.data.byteLength ?? picture.data.length);
-      // 缩成 160px 缩略图：原始大图会把曲库和 IPC 撑爆，导致批量导入卡死。
-      cover = shrinkCover(bytes) ?? `data:image/jpeg;base64,${bytes.toString('base64')}`;
+      // 默认压成 160px 缩略图：原始大图会把曲库和 IPC 撑爆，导致批量导入卡死。
+      cover = shrinkCover(bytes, maxCover) ?? `data:image/jpeg;base64,${bytes.toString('base64')}`;
       break;
     }
     embeddedLyrics = extractEmbeddedLyrics(metadata.common);
@@ -1017,11 +1005,11 @@ ipcMain.handle('track:metadata', async (_event, filePath: string): Promise<Track
   if (!cover) {
     const fast = readEmbeddedCoverFast(filePath);
     if (fast) {
-      cover = shrinkCover(fast.data) ?? `data:${fast.mime};base64,${fast.data.toString('base64')}`;
+      cover = shrinkCover(fast.data, maxCover) ?? `data:${fast.mime};base64,${fast.data.toString('base64')}`;
     }
   }
   // 兜底 2：同目录同名图片
-  if (!cover) cover = readExternalCover(filePath);
+  if (!cover) cover = readExternalCover(filePath, maxCover);
 
   // A sidecar .lrc file is preferred (it usually carries accurate timestamps).
   lyrics = readExternalLyrics(filePath, title, artist) ?? embeddedLyrics;
