@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, dialog, shell, Menu, type MenuItemConstructorOptions } from 'electron';
+import { app, BrowserWindow, ipcMain, dialog, shell, Menu, nativeImage, type MenuItemConstructorOptions } from 'electron';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as crypto from 'crypto';
@@ -525,7 +525,7 @@ async function openFilesDialog(): Promise<OpenResult> {
 ipcMain.handle('dialog:openFiles', openFilesDialog);
 
 // Expand dragged/dropped paths: audio files pass through, folders are scanned.
-function collectAudioFiles(paths: string[]): string[] {
+async function collectAudioFiles(paths: string[]): Promise<string[]> {
   const found: string[] = [];
   const seen = new Set<string>();
   const add = (file: string) => {
@@ -534,13 +534,16 @@ function collectAudioFiles(paths: string[]): string[] {
     seen.add(abs);
     found.push(abs);
   };
-  const walk = (dir: string, depth: number) => {
-    if (depth > 6 || found.length > 2000) return;
+  // 用异步 readdir 代替 readdirSync：几万文件的文件夹不会占住主进程事件循环，
+  // 窗口拖动、其他 IPC 仍能响应。每处理完一个目录让出一次事件循环。
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 6 || found.length > 5000) return;
     try {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
         if (entry.name.startsWith('.')) continue;
         const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(full, depth + 1);
+        if (entry.isDirectory()) await walk(full, depth + 1);
         else if (AUDIO_EXT.has(path.extname(entry.name).toLowerCase())) add(full);
       }
     } catch {
@@ -550,8 +553,8 @@ function collectAudioFiles(paths: string[]): string[] {
   for (const input of paths) {
     if (!input) continue;
     try {
-      const stat = fs.statSync(input);
-      if (stat.isDirectory()) walk(input, 0);
+      const stat = await fs.promises.stat(input);
+      if (stat.isDirectory()) await walk(input, 0);
       else if (AUDIO_EXT.has(path.extname(input).toLowerCase())) add(input);
     } catch {
       // missing or inaccessible paths are skipped
@@ -571,7 +574,7 @@ async function openFolderDialog(): Promise<OpenResult> {
     properties: ['openDirectory'],
   });
   if (result.canceled) return { canceled: true, paths: [] };
-  const files = collectAudioFiles(result.filePaths);
+  const files = await collectAudioFiles(result.filePaths);
   return { canceled: false, paths: files };
 }
 
@@ -772,6 +775,24 @@ function oggCover(buf: Buffer): EmbeddedCover | undefined {
   }
 }
 
+/**
+ * 把任意来源的封面字节压成 ~160px 的 JPEG data URL。
+ * 原图常有 1~8MB，几千首歌累积起来会让 localStorage 和 IPC 传输爆炸，
+ * 是导入大文件夹卡黑屏的主因。缩略图只有十几 KB，UI 里封面也就 40~80px，
+ * 160px 足够清晰。返回 undefined 表示压缩失败，调用方保留原图。
+ */
+function shrinkCover(bytes: Buffer): string | undefined {
+  try {
+    const img = nativeImage.createFromBuffer(bytes);
+    if (img.isEmpty()) return undefined;
+    const thumb = img.resize({ width: 160, height: 160, quality: 'good' });
+    const png = thumb.toPNG();
+    return `data:image/png;base64,${png.toString('base64')}`;
+  } catch {
+    return undefined;
+  }
+}
+
 function readEmbeddedCoverFast(filePath: string): EmbeddedCover | undefined {
   try {
     const stat = fs.statSync(filePath);
@@ -816,7 +837,7 @@ function readExternalCover(filePath: string): string | undefined {
       const mime = ext === '.png' ? 'image/png'
         : ext === '.webp' ? 'image/webp'
         : ext === '.jpeg' ? 'image/jpeg' : 'image/jpeg';
-      return `data:${mime};base64,${raw.toString('base64')}`;
+      return shrinkCover(raw) ?? `data:${mime};base64,${raw.toString('base64')}`;
     }
   } catch {
     // Cover is optional.
@@ -983,11 +1004,8 @@ ipcMain.handle('track:metadata', async (_event, filePath: string): Promise<Track
       const bytes = Buffer.isBuffer(picture.data)
         ? picture.data
         : Buffer.from(picture.data.buffer ?? picture.data, picture.data.byteOffset ?? 0, picture.data.byteLength ?? picture.data.length);
-      const fmt = (picture.format || 'image/jpeg').toLowerCase();
-      const mime = fmt.includes('png') ? 'image/png'
-        : fmt.includes('webp') ? 'image/webp'
-        : fmt.includes('gif') ? 'image/gif' : 'image/jpeg';
-      cover = `data:${mime};base64,${bytes.toString('base64')}`;
+      // 缩成 160px 缩略图：原始大图会把曲库和 IPC 撑爆，导致批量导入卡死。
+      cover = shrinkCover(bytes) ?? `data:image/jpeg;base64,${bytes.toString('base64')}`;
       break;
     }
     embeddedLyrics = extractEmbeddedLyrics(metadata.common);
@@ -999,8 +1017,7 @@ ipcMain.handle('track:metadata', async (_event, filePath: string): Promise<Track
   if (!cover) {
     const fast = readEmbeddedCoverFast(filePath);
     if (fast) {
-      cover = `data:${fast.mime};base64,${fast.data.toString('base64')}`;
-      console.log('[BeatFX] 内置解析到封面:', path.basename(filePath), fast.mime, fast.data.length);
+      cover = shrinkCover(fast.data) ?? `data:${fast.mime};base64,${fast.data.toString('base64')}`;
     }
   }
   // 兜底 2：同目录同名图片

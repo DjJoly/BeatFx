@@ -55,6 +55,22 @@ const readTheme = (): Theme => {
 const NATIVE_EXT = new Set(['mp3', 'wav', 'm4a', 'm4b', 'aac', 'ogg', 'oga', 'opus',
   'flac', 'aiff', 'aif', 'mp4', 'webm', 'weba']);
 
+// 仅凭路径构造最小曲目：几万条也只是字符串处理，零 IPC、零磁盘 IO。
+// 用于大文件夹导入时先把列表秒级显示出来，元数据交给后台分批补全。
+const makeMinimalTrack = (p: string): TrackMeta => {
+  const name = p.split(/[\\/]/).pop() || p;
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot + 1).toLowerCase() : '';
+  const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
+  return {
+    path: p, name,
+    title: dot > 0 ? name.slice(0, dot) : name,
+    artist: '', album: '', duration: 0,
+    native: NATIVE_EXT.has(ext),
+    folder: i > 0 ? p.slice(0, i) : p,
+  };
+};
+
 interface LyricLine { time: number; text: string }
 
 function parseLyrics(raw?: string): LyricLine[] {
@@ -364,9 +380,16 @@ export default function App() {
       if (djToggle[k]) toggleDj(k);
     });
   }, [djToggle, toggleDj, releaseAllMomentary]);
+  // 曲库写入防抖：后台补全元数据时每批都会更新 tracks，若每次都同步
+  // JSON.stringify + setItem 整个曲库，主线程会被反复卡住。合并到 600ms 一次。
+  const saveTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
     if (!hydrated.current) return;
-    localStorage.setItem('beatfx.library', JSON.stringify(tracks));
+    window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      try { localStorage.setItem('beatfx.library', JSON.stringify(tracks)); } catch { /* quota/disabled */ }
+    }, 600);
+    return () => window.clearTimeout(saveTimer.current);
   }, [tracks]);
   useEffect(() => {
     if (!hydrated.current) return;
@@ -546,13 +569,21 @@ export default function App() {
         // Re-read those tracks in the background so covers and lyrics appear after an upgrade.
         const stale = savedTracks.filter((t) => !t.cover || /^data:[^;]+;base64,\d+[,.]/.test(t.cover));
         if (stale.length) {
-          Promise.all(stale.map((t) => window.beatfx.readMeta(t.path).catch(() => null))).then((refreshed) => {
-            const updates = new Map<string, TrackMeta>();
-            refreshed.forEach((meta, i) => {
-              if (meta) updates.set(stale[i].path, { ...meta, lyrics: stale[i].lyrics ?? meta.lyrics });
-            });
-            if (updates.size) setTracks((old) => old.map((t) => updates.get(t.path) ?? t));
-          });
+          // 分批补封面，避免启动时一次性并发几百个 readMeta 拖慢冷启动。
+          const refreshStale = async () => {
+            const BATCH = 8;
+            for (let i = 0; i < stale.length; i += BATCH) {
+              const batch = stale.slice(i, i + BATCH);
+              const refreshed = await Promise.all(batch.map((t) => window.beatfx.readMeta(t.path).catch(() => null)));
+              const updates = new Map<string, TrackMeta>();
+              refreshed.forEach((meta, j) => {
+                if (meta) updates.set(batch[j].path, { ...meta, lyrics: batch[j].lyrics ?? meta.lyrics });
+              });
+              if (updates.size) setTracks((old) => old.map((t) => updates.get(t.path) ?? t));
+              await new Promise<void>((r) => setTimeout(r, 0));
+            }
+          };
+          void refreshStale();
         }
       }
       if (savedEffects) setEffects(noEchoWithSurround({ ...DEFAULT_EFFECTS, ...savedEffects }));
@@ -592,21 +623,43 @@ export default function App() {
     });
   }
 
+  // 元数据补全任务代次：拖入新文件夹时让旧的后台补全作废，避免交错覆盖。
+  const enrichGen = useRef(0);
+
   async function addPaths(paths: string[]) {
     if (!paths.length) return;
-    setStatus(`正在读取 ${paths.length} 个文件 …`);
-    const metas = await Promise.all(paths.map((p) => window.beatfx.readMeta(p).catch(() => null)));
-    const valid = metas.filter((m): m is TrackMeta => !!m);
-    if (!valid.length) {
-      setStatus('没有识别到可播放的音频文件');
+    // 去重（含当前列表），只处理真正新的路径。
+    const seen = new Set(tracks.map((t) => t.path));
+    const fresh = paths.filter((p) => !seen.has(p) && !seen.has(p.replace(/\\/g, '/')));
+    if (!fresh.length) {
+      setStatus(`这些歌曲已在列表中（扫描到 ${paths.length} 首）`);
       return;
     }
-    const seen = new Set(tracks.map((t) => t.path));
-    const fresh = valid.filter((t) => !seen.has(t.path));
-    if (fresh.length) setTracks((old) => [...old, ...fresh]);
-    setStatus(fresh.length
-      ? `已加入 ${fresh.length} 首歌曲`
-      : `这些歌曲已在列表中（扫描到 ${valid.length} 首）`);
+    // 第一步：零成本构造轻量曲目，一次性加入列表——界面立刻显示，不等任何磁盘 IO。
+    const minimal = fresh.map(makeMinimalTrack);
+    setTracks((old) => [...old, ...minimal]);
+    setStatus(`已加入 ${minimal.length} 首，正在后台补全信息 …`);
+
+    // 第二步：后台分批补元数据。每批只有 8 个并发，批间让出主线程，
+    // 避免几万个 IPC 同时打过来把渲染进程压垮（这正是大文件夹黑屏的原因）。
+    const gen = ++enrichGen.current;
+    const BATCH = 8;
+    let done = 0;
+    for (let i = 0; i < fresh.length && gen === enrichGen.current; i += BATCH) {
+      const batch = fresh.slice(i, i + BATCH);
+      const metas = await Promise.all(batch.map((p) => window.beatfx.readMeta(p).catch(() => null)));
+      if (gen !== enrichGen.current) break;
+      const updates = new Map<string, TrackMeta>();
+      metas.forEach((m) => { if (m) updates.set(m.path, m); });
+      if (updates.size) {
+        setTracks((old) => old.map((t) => updates.get(t.path) ?? updates.get(t.path.replace(/\\/g, '/')) ?? t));
+      }
+      done += batch.length;
+      setStatus(`已加入 ${minimal.length} 首 · 正在补全 ${done}/${fresh.length} …`);
+      // 让出主线程一帧，保证界面持续重绘、可响应操作。
+      await new Promise<void>((r) => setTimeout(r, 0));
+    }
+    if (gen === enrichGen.current) setStatus(`已加入 ${minimal.length} 首歌曲`);
   }
 
   const isFileDrag = (event: React.DragEvent) =>
