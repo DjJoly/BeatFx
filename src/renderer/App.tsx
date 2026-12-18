@@ -9,6 +9,7 @@ import {
 import type { TrackMeta } from '../types';
 import { AudioEngine } from './audio/AudioEngine';
 import { DEFAULT_EFFECTS, PRESETS, type EffectsState } from './presets';
+import { loadAllCovers, saveCovers, removeCovers, clearCovers } from './coverStore';
 
 const fmt = (seconds: number) => {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
@@ -464,20 +465,17 @@ export default function App() {
   // 造成"点关闭按钮有延迟"。真正有未保存变更时才同步落盘，兼顾不丢数据。
   const persistedRef = useRef<TrackMeta[] | null>(null);
   const persistLibrary = useCallback((list: TrackMeta[]) => {
-    if (list === persistedRef.current) return; // 没有变更，避免重复序列化大封面
-    // 曲目元数据与封面分离存储。封面 base64 单首可达数 KB，几百首就能撑爆
-    // localStorage 约 5MB 配额；旧逻辑超限时把 cover 全删掉写回，导致重启后
-    // 封面全丢。现在元数据单独存（极小、几乎不会超限），封面单独存；封面
-    // 写不下时保留上一份成功写入的缓存，绝不清空已有封面。
+    if (list === persistedRef.current) return; // 没有变更，避免重复序列化
+    // 曲库元数据（去掉封面后极小）存 localStorage，封面改存 IndexedDB。
+    // 关键：旧版把封面 base64 一起塞进 localStorage，几百首就超 5MB 配额，
+    // setItem 抛错被吞掉后再也写不进，重启封面全丢。IndexedDB 容量以磁盘为
+    // 限、异步不阻塞主线程，且按 key 增量写入，彻底根治封面丢失。
     const meta = list.map(({ cover, ...rest }) => rest);
     try { localStorage.setItem('beatfx.library', JSON.stringify(meta)); } catch { /* storage disabled */ }
     const covers: Record<string, string> = {};
     for (const t of list) if (t.cover) covers[t.path] = t.cover;
-    try {
-      localStorage.setItem('beatfx.covers', JSON.stringify(covers));
-    } catch {
-      // 封面缓存超配额：保留上一份 beatfx.covers，不覆盖、不清空。
-    }
+    // 异步增量写封面；不等待，避免阻塞关闭。saveCovers 只 put 不删除其它条目。
+    void saveCovers(covers).catch(() => { /* IndexedDB unavailable */ });
     persistedRef.current = list;
   }, []);
   useEffect(() => {
@@ -668,23 +666,47 @@ export default function App() {
     window.beatfx.onFilesDropped((paths) => { addPaths(paths); });
     window.beatfx.onFilesOpen((paths) => { fastOpenAndPlay(paths); });
 
-    try {
-      const savedTracks = JSON.parse(localStorage.getItem('beatfx.library') || '[]') as TrackMeta[];
-      const savedEffects = JSON.parse(localStorage.getItem('beatfx.effects') || 'null') as EffectsState | null;
-      let savedCovers: Record<string, string> = {};
-      try { savedCovers = JSON.parse(localStorage.getItem('beatfx.covers') || '{}') as Record<string, string>; } catch { /* ignore */ }
+    // 恢复曲库：元数据从 localStorage 同步读（极小），封面从 IndexedDB 异步读。
+    // 关键：旧版把封面塞进 localStorage（5MB 配额），超限写入被吞掉后封面再也
+    // 存不进、重启全丢。现在封面走 IndexedDB，容量以磁盘为限，且异步不阻塞首屏。
+    void (async () => {
+      let savedTracks: TrackMeta[] = [];
+      let savedEffects: EffectsState | null = null;
+      try {
+        savedTracks = JSON.parse(localStorage.getItem('beatfx.library') || '[]') as TrackMeta[];
+        savedEffects = JSON.parse(localStorage.getItem('beatfx.effects') || 'null') as EffectsState | null;
+      } catch { /* ignore broken storage */ }
+
+      // 读取 IndexedDB 封面；同时把旧 localStorage 封面迁移过来（仅补缺，不覆盖）。
+      let covers: Record<string, string> = {};
+      try { covers = await loadAllCovers(); } catch { /* ignore */ }
+      try {
+        const legacyRaw = localStorage.getItem('beatfx.covers');
+        if (legacyRaw) {
+          const legacy = JSON.parse(legacyRaw) as Record<string, string>;
+          const missing: Record<string, string> = {};
+          for (const [p, c] of Object.entries(legacy)) {
+            if (c && !covers[p]) missing[p] = c;
+          }
+          if (Object.keys(missing).length) {
+            await saveCovers(missing).catch(() => undefined);
+            Object.assign(covers, missing);
+          }
+          localStorage.removeItem('beatfx.covers'); // 迁移完成，移除旧的超限隐患
+        }
+      } catch { /* ignore */ }
+
       if (Array.isArray(savedTracks) && savedTracks.length) {
-        // 合并封面：优先独立封面缓存，兼容旧版内嵌在曲目里的 cover。
-        const merged = savedTracks.map((t) => ({ ...t, cover: savedCovers[t.path] ?? t.cover }));
+        const merged = savedTracks.map((t) => ({ ...t, cover: covers[t.path] ?? t.cover }));
         setTracks(merged);
-        // 旧版坏封面串（逗号分隔字节）在升级后补一次即可。关键：很多曲目本身
-        // 根本没有封面，若每次启动都重扫，readMeta 会逐首读盘+解析，几百首就是
-        // 几分钟的卡顿，而且补完还是空的、下次照样重扫——这正是"卡几分钟"的元凶。
-        // 用一次性标记：升级后只补这一轮，之后冷启动零磁盘 IO。
-        const staleKey = 'beatfx.coverfix.v2';
-        const stale = merged.filter((t) => !t.cover || /^data:[^;]+;base64,\d+[,.]/.test(t.cover));
+        // 一次性补扫：把旧版因 localStorage 超限而丢掉的封面，从原文件重新读回并存入
+        // IndexedDB。用新版本号 v3，让本次升级后只补这一轮，恢复历史丢失的封面；
+        // 补扫结果会立即写入 IndexedDB，之后冷启动零磁盘 IO、不再卡顿。
+        // 仅对确实没有封面的曲目补扫；有过封面的直接走 IndexedDB，不重复读盘。
+        const staleKey = 'beatfx.coverfix.v3';
+        const stale = merged.filter((t) => !t.cover);
         if (stale.length && !localStorage.getItem(staleKey)) {
-          const refreshStale = async () => {
+          window.setTimeout(() => void (async () => {
             const BATCH = 4;
             for (let i = 0; i < stale.length; i += BATCH) {
               const batch = stale.slice(i, i + BATCH);
@@ -698,14 +720,12 @@ export default function App() {
               await new Promise<void>((r) => setTimeout(r, 40));
             }
             localStorage.setItem(staleKey, '1');
-          };
-          // 首屏显示、交互恢复后再开始补，避免和冷启动抢主线程。
-          window.setTimeout(() => void refreshStale(), 2000);
+          })(), 2500);
         }
       }
       if (savedEffects) setEffects(noEchoWithSurround({ ...DEFAULT_EFFECTS, ...savedEffects }));
-    } catch { /* ignore broken storage */ }
-    hydrated.current = true;
+      hydrated.current = true;
+    })();
 
     return () => { window.clearTimeout(warmId); offs.forEach((off) => off()); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -891,6 +911,7 @@ export default function App() {
       setCurrent(current - 1);
     }
     setTracks((old) => old.filter((t) => t.path !== path));
+    void removeCovers([path]).catch(() => undefined);
     setPendingPlayPath((p) => (p === path ? null : p));
     setContextMenu(null);
     setStatus(`已从列表移除「${track.title}」，原文件未删除`);
@@ -901,6 +922,7 @@ export default function App() {
     engine.pause();
     setPlaying(false);
     setTracks([]);
+    void clearCovers().catch(() => undefined);
     setCurrent(null);
     setTime(0);
     setDuration(0);
@@ -927,6 +949,7 @@ export default function App() {
       setCurrent(current - shift);
     }
     setTracks((old) => old.filter((t) => !removePaths.has(t.path)));
+    void removeCovers([...removePaths]).catch(() => undefined);
     setPendingPlayPath((p) => (p && removePaths.has(p) ? null : p));
     setContextMenu(null);
     setStatus(`已从列表移出「${folderLabel(folder)}」的 ${count} 首，原文件未删除`);

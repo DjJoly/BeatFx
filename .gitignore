@@ -16,3 +16,6 @@ resources/ffmpeg-*
 icon-compare.html
 ui-preview.png
 index-*.js
+
+# WorkBuddy 本地工作数据
+.workbuddy/
